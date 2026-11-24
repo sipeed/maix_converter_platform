@@ -40,6 +40,10 @@
       "jobForm.dragHint": "点击选择，或拖拽文件到这里",
       "jobForm.target": "目标设备",
       "jobForm.yoloVersion": "YOLO 版本",
+      "task.detect": "Detect",
+      "task.seg": "Seg",
+      "task.obb": "OBB",
+      "task.pose": "Pose",
       "jobForm.task": "任务类型",
       "jobForm.imagesNum": "图片数量",
       "jobForm.fastMode": "快速模式",
@@ -151,6 +155,10 @@
       "jobForm.dragHint": "Click to choose, or drag a file here",
       "jobForm.target": "Target device",
       "jobForm.yoloVersion": "YOLO version",
+      "task.detect": "Detect",
+      "task.seg": "Seg",
+      "task.obb": "OBB",
+      "task.pose": "Pose",
       "jobForm.task": "Task type",
       "jobForm.imagesNum": "Image count",
       "jobForm.fastMode": "Fast mode",
@@ -244,7 +252,9 @@
     downloadedJobIds: new Set(),
     openRequestId: 0,
     reconnectTimer: null,
+    reconnectDelay: 0,
     streamFinished: false,
+    streamFatal: false,
   };
   let uploadHideTimer = 0;
   let authPromptPromise = null;
@@ -318,14 +328,24 @@
       option.addEventListener("click", () => selectYoloOption(option));
       option.addEventListener("keydown", (event) => handleYoloOptionKeydown(event, option));
     });
+    $("taskSelectButton").addEventListener("click", () => {
+      setTaskMenuOpen($("taskSelectMenu").hidden);
+    });
+    $("taskSelectButton").addEventListener("keydown", handleTaskButtonKeydown);
+    document.querySelectorAll("#taskSelect .select-option").forEach((option) => {
+      option.addEventListener("click", () => selectTaskOption(option));
+      option.addEventListener("keydown", (event) => handleTaskOptionKeydown(event, option));
+    });
     syncTaskOptions($("yoloVersion").value);
     document.addEventListener("click", (event) => {
       if (!$("yoloSelect").contains(event.target)) setYoloMenuOpen(false);
+      if (!$("taskSelect").contains(event.target)) setTaskMenuOpen(false);
       if (!$("languageSelectControl").contains(event.target)) setLanguageMenuOpen(false);
     });
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape") {
         setYoloMenuOpen(false);
+        setTaskMenuOpen(false);
         setLanguageMenuOpen(false);
       }
     });
@@ -527,6 +547,7 @@
   }
 
   function resetJobDisplay() {
+    clearReconnectTimer();
     state.currentJob = null;
     $("jobId").textContent = "-";
     $("jobModel").textContent = "-";
@@ -551,6 +572,7 @@
     }
     $("modelName").value = file.name.replace(/\.[^.]+$/, "");
     updateYoloVersionFromFileName(file.name);
+    updateTaskFromFileName(file.name);
     updateModelFileHelp();
   }
 
@@ -565,6 +587,79 @@
     }
   }
 
+  function updateTaskFromFileName(fileName) {
+    const lower = fileName.toLowerCase();
+    if (/(^|[-_.])seg([-_.]|$)/.test(lower)) setTask("seg");
+    else if (/(^|[-_.])obb([-_.]|$)/.test(lower)) setTask("obb");
+    else setTask("detect");   // no hint in the name: fall back so a stale Seg/OBB choice is not kept
+  }
+
+  function setTaskMenuOpen(open) {
+    $("taskSelectMenu").hidden = !open;
+    $("taskSelectButton").setAttribute("aria-expanded", String(open));
+    $("taskSelect").classList.toggle("open", open);
+  }
+
+  function setTask(value) {
+    const option = document.querySelector(`#taskSelect .select-option[data-value="${value}"]`);
+    if (!option || option.disabled) return;   // yolo26 only offers detect
+    $("task").value = value;
+    $("taskSelectLabel").textContent = option.dataset.label || value;
+    document.querySelectorAll("#taskSelect .select-option").forEach((item) => {
+      const selected = item.dataset.value === value;
+      item.classList.toggle("active", selected);
+      item.setAttribute("aria-selected", String(selected));
+    });
+  }
+
+  function selectTaskOption(option) {
+    if (option.disabled) return;
+    setTask(option.dataset.value);
+    setTaskMenuOpen(false);
+    $("taskSelectButton").focus();
+  }
+
+  function handleTaskButtonKeydown(event) {
+    if (!["ArrowDown", "Enter", " "].includes(event.key)) return;
+    event.preventDefault();
+    setTaskMenuOpen(true);
+    const active = document.querySelector("#taskSelect .select-option.active");
+    (active && !active.disabled ? active : taskOptions()[0])?.focus();
+  }
+
+  function handleTaskOptionKeydown(event, option) {
+    const options = taskOptions();
+    const currentIndex = options.indexOf(option);
+    if (currentIndex < 0) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const offset = event.key === "ArrowDown" ? 1 : -1;
+      options[(currentIndex + offset + options.length) % options.length].focus();
+    } else if (event.key === "Home" || event.key === "End") {
+      event.preventDefault();
+      options[event.key === "Home" ? 0 : options.length - 1].focus();
+    } else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      selectTaskOption(option);
+    }
+  }
+
+  function taskOptions() {
+    return Array.from(document.querySelectorAll("#taskSelect .select-option")).filter((item) => !item.disabled);
+  }
+
+  function taskLabel(task) {
+    if (!task) return "-";
+    const key = `task.${task}`;
+    const label = t(key);
+    return label === key ? task : label;
+  }
+
+  function formatModelKind(job) {
+    const version = job.yolo_version || "-";
+    return job.task ? `${version} · ${taskLabel(job.task)}` : version;
+  }
+
   function setYoloMenuOpen(open) {
     $("yoloSelectMenu").hidden = !open;
     $("yoloSelectButton").setAttribute("aria-expanded", String(open));
@@ -572,15 +667,14 @@
   }
 
   function syncTaskOptions(yoloVersion) {
-    const select = $("task");
-    if (!select) return;
     const onlyDetect = yoloVersion === "yolo26";
-    Array.from(select.options).forEach((option) => {
-      if (option.value === "detect") return;
+    document.querySelectorAll("#taskSelect .select-option").forEach((option) => {
+      if (option.dataset.value === "detect") return;
       option.disabled = onlyDetect;
       option.hidden = onlyDetect;
     });
-    if (onlyDetect) select.value = "detect";
+    setTaskMenuOpen(false);
+    if (onlyDetect) setTask("detect");
   }
 
   function setYoloVersion(value, label, meta) {
@@ -862,7 +956,7 @@
     card.innerHTML = `
       <strong title="${escapeHtml(job.job_id)}">${escapeHtml(job.job_id)}</strong>
       <span>${escapeHtml(job.model_name || "-")}</span>
-      <span>${escapeHtml(job.yolo_version || "-")}</span>
+      <span>${escapeHtml(formatModelKind(job))}</span>
       <span>${escapeHtml(formatTarget(job.target))}</span>
       <span>${escapeHtml(statusLabel(job.status))}</span>
       <div class="job-card-actions"></div>
@@ -890,6 +984,7 @@
   async function openJob(jobId, options = {}) {
     if (!jobId) return;
     const requestId = ++state.openRequestId;
+    clearReconnectTimer();
     closeLogSocket();
     state.currentJobId = jobId;
     resetJobDisplay();
@@ -934,6 +1029,7 @@
     $("jobDone").textContent = formatTime(job.completed_at);
     $("jobConfig").textContent = [
       job.yolo_version || "-",
+      job.task ? taskLabel(job.task) : "",
       formatTarget(job.target),
       Array.isArray(job.imgsz) ? job.imgsz.join("x") : "",
       job.images_num ? t("config.images", { count: job.images_num }) : "",
@@ -982,6 +1078,12 @@
     });
   }
 
+  function clearReconnectTimer() {
+    if (!state.reconnectTimer) return;
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+
   function closeLogSocket() {
     if (!state.socket) return;
     state.socket.close();
@@ -989,39 +1091,40 @@
   }
 
   function connectLog(jobId, requestId) {
-    if (state.reconnectTimer) {
-      clearTimeout(state.reconnectTimer);
-      state.reconnectTimer = null;
-    }
+    clearReconnectTimer();
     closeLogSocket();
     state.streamFinished = false;
+    state.streamFatal = false;
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(`${protocol}//${location.host}/api/jobs/${encodeURIComponent(jobId)}/stream`);
     state.socket = socket;
     socket.onmessage = (event) => {
       if (state.socket !== socket || requestId !== state.openRequestId || state.currentJobId !== jobId) return;
       const payload = JSON.parse(event.data);
+      state.reconnectDelay = 0;   // a live connection resets the backoff
       if (payload.type === "job") renderJob(payload.job);
       if (payload.type === "log") appendLog(payload.text);
-      if (payload.type === "error") appendLog(`\n[error] ${payload.message}\n`);
+      if (payload.type === "error") {
+        // fatal (e.g. the job was deleted): reconnecting would just loop forever
+        state.streamFatal = true;
+        appendLog(`\n[error] ${payload.message}\n`);
+      }
       if (payload.type === "done") {
         state.streamFinished = true;
         loadJobs();
       }
     };
-    socket.onerror = () => {
-      if (state.socket === socket && requestId === state.openRequestId && state.currentJobId === jobId) {
-        appendLog(`\n[${t("log.connectError")}]\n`);
-      }
-    };
     socket.onclose = () => {
       if (state.socket === socket) state.socket = null;
+      // a newer socket already took over (user switched jobs / re-opened the same job)
+      else if (state.socket) return;
       if (requestId !== state.openRequestId || state.currentJobId !== jobId) return;
-      if (state.streamFinished) return;
-      if (["success", "failed", "cancelled"].includes(state.currentJob && state.currentJob.status)) return;
+      if (state.streamFinished || state.streamFatal) return;
+      if (["success", "failed", "cancelled"].includes(state.currentJob?.status)) return;
       // the server replays the log from the beginning, so drop the stale copy first
       clearLog("log.reconnecting");
-      state.reconnectTimer = setTimeout(() => connectLog(jobId, requestId), 1000);
+      state.reconnectDelay = Math.min((state.reconnectDelay || 500) * 2, 8000);
+      state.reconnectTimer = setTimeout(() => connectLog(jobId, requestId), state.reconnectDelay);
     };
   }
 

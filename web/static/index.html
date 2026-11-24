@@ -116,11 +116,25 @@
 
           <div class="field">
             <span data-i18n="jobForm.task">任务类型</span>
-            <select id="task" name="task">
-              <option value="detect" selected>Detect</option>
-              <option value="seg">Seg</option>
-              <option value="obb">OBB</option>
-            </select>
+            <input id="task" name="task" type="hidden" value="detect" />
+            <span class="select-control" id="taskSelect">
+              <button class="select-button" id="taskSelectButton" type="button" aria-haspopup="listbox" aria-expanded="false">
+                <span class="select-value">
+                  <strong id="taskSelectLabel">Detect</strong>
+                </span>
+              </button>
+              <span class="select-menu" id="taskSelectMenu" role="listbox" hidden>
+                <button class="select-option active" type="button" role="option" data-value="detect" data-label="Detect" aria-selected="true">
+                  <span><strong>Detect</strong></span>
+                </button>
+                <button class="select-option" type="button" role="option" data-value="seg" data-label="Seg" aria-selected="false">
+                  <span><strong>Seg</strong></span>
+                </button>
+                <button class="select-option" type="button" role="option" data-value="obb" data-label="OBB" aria-selected="false">
+                  <span><strong>OBB</strong></span>
+                </button>
+              </span>
+            </span>
           </div>
 
           <div class="grid-two">

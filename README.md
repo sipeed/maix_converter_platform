@@ -596,6 +596,10 @@ yolo11n_vnpu.axmodel
 
 任务类型会影响输出节点选择和 `.mud` 里的 `type`（`detector` / `seg` / `obb`）。当前不包含 pose。YOLO11 和 YOLOv8 的 `.pt -> .onnx` 导出使用当前 Python 环境里的 `ultralytics` 包；如果上传 `.onnx`，平台会直接使用 ONNX 进入后续转换。
 
+选择模型文件时会按文件名自动预选：包含 `-seg` / `_seg` 选 Seg，包含 `-obb` / `_obb` 选 OBB，否则回到 Detect。文件名没有提示时也不用担心选错——转换开始前平台会读模型 metadata 里的真实任务类型，和你的选择不一致会直接报错，不会静默产出一个缺少 mask / 角度输出的模型。
+
+> `Seg` / `OBB` 的 `.mud` 需要 MaixPy 支持对应任务类型（YOLO11 侧是 `nn.YOLO11` 的 `type` 分支，YOLOv8 继承同一套实现）。固件过旧时加载会报 `type [seg] not support`，升级 MaixPy 即可。
+
 | 选项 | `.mud` model_type | Detect 输出节点 |
 |------|-------------------|-----------------|
 | YOLO26 | `yolo26` | 6 个 `one2one_cv2 / one2one_cv3` 输出 |
@@ -611,7 +615,7 @@ Seg / OBB 的输出节点（同样对应 MaixPy 文档里的方案二）：
 | YOLO11 OBB | `/model.23/dfl/conv/Conv_output_0`、`/model.23/Sigmoid_1_output_0`、`/model.23/Sigmoid_output_0` |
 | YOLOv8 OBB | `/model.22/dfl/conv/Conv_output_0`、`/model.22/Sigmoid_1_output_0`、`/model.22/Sigmoid_output_0` |
 
-> 转换开始前平台会先检查这些节点是否真的存在于你的 ONNX 里；不存在会直接报错并列出候选节点名（`Concat` / `Sigmoid` / `dfl` / `output` 相关），照着改 profile 即可。
+> 转换开始前平台会先检查这些节点是否真的存在于你的 ONNX 里；不存在会直接报错，并把**模型图末尾的候选张量连 shape 一起**列出来（例如 `(1, 32, 6300) /model.23/Concat_2_output_0`），照着 shape 认节点、改 profile 即可。
 
 > 节点名对应 Ultralytics 8.4.x 导出的 ONNX（`output1` 是 ONNX 图输出名）。旧版 Ultralytics 导出的图里 mask 系数节点可能叫 `Concat_output_0`，如果转换后在设备上报 `Tensors get tensor idx error`，先核对 ONNX 里 32 通道的那个 Concat 节点实际叫什么。
 >

@@ -1,6 +1,6 @@
 # Maix Converter Platform 开发文档
 
-当前阶段目标：YOLO detect + MaixCam2 + Pulsar2。
+当前阶段目标：YOLO detect / seg / obb + MaixCam2 + Pulsar2（MaixCAM / MaixCAM Pro 走 TPU-MLIR 后端）。
 
 支持输入：
 
@@ -10,6 +10,7 @@
 - YOLO11 `.pt`，会先用 Ultralytics 导出 ONNX，再进入 MaixCam2 转换流程
 - YOLOv8 `.onnx`
 - YOLOv8 `.pt`，会先用 Ultralytics 导出 ONNX，再进入 MaixCam2 转换流程
+- YOLO11 / YOLOv8 的 seg、obb 任务（`.pt` 或 `.onnx`）
 - 量化图片目录或 `.zip` 压缩包
 
 ## 输入目录
@@ -133,20 +134,41 @@ jobs/20260708_120000_yolo26n_maixcam2_yolo26/
 
 ## YOLO Profile
 
-当前只接入 MaixCam2 detect 任务：
+`converter/yolo/node_profiles.py` 按 (`yolo_version`, `task`) 提供输出节点表：
 
-| YOLO 版本 | MUD `model_type` | 输出节点 |
-| --- | --- | --- |
-| YOLO26 | `yolo26` | `/model.23/one2one_cv2.0/one2one_cv2.0.2/Conv_output_0`<br>`/model.23/one2one_cv2.1/one2one_cv2.1.2/Conv_output_0`<br>`/model.23/one2one_cv2.2/one2one_cv2.2.2/Conv_output_0`<br>`/model.23/one2one_cv3.0/one2one_cv3.0.2/Conv_output_0`<br>`/model.23/one2one_cv3.1/one2one_cv3.1.2/Conv_output_0`<br>`/model.23/one2one_cv3.2/one2one_cv3.2.2/Conv_output_0` |
-| YOLO11 | `yolo11` | `/model.23/dfl/conv/Conv_output_0`<br>`/model.23/Sigmoid_output_0` |
-| YOLOv8 | `yolov8` | `/model.22/dfl/conv/Conv_output_0`<br>`/model.22/Sigmoid_output_0` |
+| YOLO 版本 | 任务 | MUD `model_type` | MUD `type` | 输出节点 |
+| --- | --- | --- | --- | --- |
+| YOLO26 | detect | `yolo26` | `detector` | 6 个 `one2one_cv2.x / one2one_cv3.x` 的 `Conv_output_0` |
+| YOLO11 | detect | `yolo11` | `detector` | `/model.23/dfl/conv/Conv_output_0`<br>`/model.23/Sigmoid_output_0` |
+| YOLOv8 | detect | `yolov8` | `detector` | `/model.22/dfl/conv/Conv_output_0`<br>`/model.22/Sigmoid_output_0` |
+| YOLO11 | seg | `yolo11` | `seg` | `/model.23/dfl/conv/Conv_output_0`<br>`/model.23/Sigmoid_output_0`<br>`/model.23/Concat_2_output_0`<br>`output1` |
+| YOLOv8 | seg | `yolov8` | `seg` | `/model.22/...` 同上 4 个 |
+| YOLO11 | obb | `yolo11` | `obb` | `/model.23/dfl/conv/Conv_output_0`<br>`/model.23/Sigmoid_1_output_0`<br>`/model.23/Sigmoid_output_0` |
+| YOLOv8 | obb | `yolov8` | `obb` | `/model.22/...` 同上 3 个 |
 
-YOLO11 这里使用 MaixPy 文档里 MaixCam2 推荐的两个输出节点。不要使用 `/model.23/Concat_output_0`、`/model.23/Concat_1_output_0`、`/model.23/Concat_2_output_0` 这组三输出方案；它在 MaixCam2 上容易量化失败。
+YOLO11 / YOLOv8 使用 MaixPy 文档里的方案二（`dfl` + `Sigmoid`，seg 再加 mask 系数 Concat 和 proto `output1`）。不要用 `/model.2x/Concat_*` 三输出方案给 MaixCam2，它在该平台上容易量化失败。
+
+### `dst_perm` 约定（重要）
+
+Pulsar2 的 `output_processors[].dst_perm` 会改写在 axmodel 里声明的输出维度，而 MaixPy 是按 shape 分支解析输出的：
+
+- **YOLO26 必须保留 `dst_perm = [0,2,3,1]`** —— `maix_nn_yolo26.hpp` 在 MaixCAM2 上只按 NHWC 解析；
+- **YOLO11 / YOLOv8 不能加 `dst_perm`** —— `dfl/conv` 的输出是 NCHW `(1,1,4,N)`，MaixPy 的 mode-2 分支要求 `shape[1]==1 && shape[2]==4`，加了 perm 会变成 `(1,4,N,1)` 而解析失败。
+
+调试「能编译、但设备上报 `output node shape error` / `Tensors get tensor idx error`」时，先核对这一条。
+
+### 转换前的两道校验
+
+`convert_cli.py` 在启动 Docker 之前会做两件事，失败即中止，省掉几分钟编译：
+
+1. `ensure_task_matches()`：读 ONNX `metadata_props["task"]`（Ultralytics 会写入 `detect` / `segment` / `obb`），和所选任务不一致直接报错。这一步专门防「拿 seg 模型选了 Detect」——那种情况所有 detect 节点都存在，只查存在性发现不了，结果会静默产出一个没有 mask 的模型。metadata 被剥掉时退化为按形状告警。
+2. `validate_output_nodes()`：确认 profile 里的节点名都存在于图中；缺失时把**图末尾的 head 张量连 shape 一起**列出来，方便照着改 profile（早期版本按名字关键词过滤，会命中 98% 的张量并列出 backbone 层，等于没用）。
 
 后续计划：
 
 - YOLOv5 detect
-- MaixCam / MaixCam Pro 后端
+- pose / 分割与 OBB 的 MaixCAM 侧验证
+- 手动选择输出节点
 
 ## Web API
 
@@ -173,6 +195,12 @@ http://127.0.0.1:8000/
 ```
 
 页面支持模型上传、数据集上传、上传进度、实时日志、任务状态、任务配置回显、失败错误摘要、结果 zip 下载和任务删除。
+
+## 运行注意：一个 jobs 目录只能跑一个实例
+
+`web.app` 启动时会执行 `reconcile_interrupted_jobs()`：把 `jobs/` 下所有 `queued` / `running` 的任务标记为 `cancelled`（并尝试杀掉记录的进程、清理 Docker 容器）。这是为了处理上次异常退出留下的残留。
+
+副作用是：**如果在已有实例正在转换时，再从同一个 `jobs/` 目录启动第二个实例（哪怕是换个端口做调试），正在跑的任务会被立刻取消。** 需要并行跑两个服务时，请给第二个实例指定不同的工作目录，或者先停掉第一个。
 
 ## 任务清理策略
 

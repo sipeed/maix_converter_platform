@@ -713,6 +713,11 @@ h2 {
   color: var(--blue);
 }
 
+.select-option:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .select-option.active::after {
   border-color: var(--blue);
 }

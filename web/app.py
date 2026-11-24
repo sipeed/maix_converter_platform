@@ -1,4 +1,5 @@
 import asyncio
+import codecs
 import hmac
 import ipaddress
 import json
@@ -59,7 +60,8 @@ MAX_JOB_REQUEST_BYTES = MAX_MODEL_UPLOAD_BYTES + MAX_DATASET_UPLOAD_BYTES + 16 *
 MAX_CONCURRENT_JOBS = read_env_int("MAIX_MAX_CONCURRENT_JOBS", 1, min_value=1)
 MAX_LOG_RESPONSE_BYTES = read_env_int("MAIX_MAX_LOG_RESPONSE_MB", 8, min_value=1) * 1024 * 1024
 MAX_API_LOG_BYTES = read_env_int("MAIX_MAX_API_LOG_MB", 64, min_value=1) * 1024 * 1024
-LOG_STREAM_CHUNK_CHARS = 256 * 1024
+# Bytes (not characters): the log is streamed from a byte offset, decoding happens per chunk.
+LOG_STREAM_CHUNK_BYTES = 256 * 1024
 JSON_REPLACE_RETRIES = 30
 JSON_REPLACE_DELAY_SECONDS = 0.1
 
@@ -439,6 +441,9 @@ async def stream_job(websocket: WebSocket, job_id: str):
         return
 
     offsets = {"api.log": 0, "convert.log": 0}
+    # Keep half-decoded UTF-8 sequences between chunks so a chunk boundary never
+    # produces a stray replacement character in the middle of a multi-byte char.
+    decoders: dict[str, codecs.IncrementalDecoder] = {}
     last_status = None
     last_job_mtime = 0.0
 
@@ -465,16 +470,26 @@ async def stream_job(websocket: WebSocket, job_id: str):
                 path = job_dir / name
                 if not path.exists():
                     continue
-                size = path.stat().st_size
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    continue
                 if size < offsets[name]:
                     offsets[name] = 0
+                    decoders.pop(name, None)
                 if size > offsets[name]:
-                    with path.open("r", encoding="utf-8", errors="replace") as f:
+                    with path.open("rb") as f:
                         f.seek(offsets[name])
-                        chunk = f.read(LOG_STREAM_CHUNK_CHARS)
+                        raw = f.read(LOG_STREAM_CHUNK_BYTES)
                         offsets[name] = f.tell()
-                    if chunk:
-                        await websocket.send_json({"type": "log", "name": name, "text": chunk})
+                    if raw:
+                        decoder = decoders.get(name)
+                        if decoder is None:
+                            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                            decoders[name] = decoder
+                        chunk = decoder.decode(raw)
+                        if chunk:
+                            await websocket.send_json({"type": "log", "name": name, "text": chunk})
 
             if job.get("status") in FINISHED_STATUSES:
                 await websocket.send_json({"type": "done", "status": job.get("status")})
@@ -1022,6 +1037,7 @@ def read_job_summary(job_dir: Path) -> dict:
         "model_name": job.get("model_name", ""),
         "target": job.get("target", ""),
         "yolo_version": job.get("yolo_version", ""),
+        "task": job.get("task", ""),
         "labels_num": job.get("labels_num", ""),
         "created_at": job.get("created_at", ""),
         "completed_at": job.get("completed_at", ""),

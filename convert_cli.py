@@ -166,6 +166,7 @@ def main():
         elif suffix != ".onnx":
             raise ValueError(f"unsupported model suffix: {model_path.suffix}, expected .pt or .onnx")
 
+        ensure_task_matches(model_path, profile)
         validate_output_nodes(model_path, profile)
         input_shape = read_onnx_input_hw(model_path, fallback=(height, width))
         metadata["requested_imgsz"] = [width, height]
@@ -362,6 +363,150 @@ def new_job_dir(root: Path, model_name: str, profile, target: str) -> Path:
     raise ValueError(f"unsupported target: {target}")
 
 
+TASK_LABELS = {
+    "detect": "Detect",
+    "seg": "Seg",
+    "obb": "OBB",
+    "pose": "Pose",
+    "classify": "Classify",
+}
+
+# Ultralytics writes the task into the ONNX metadata ("detect" / "segment" / "obb" / ...).
+ULTRALYTICS_TASKS = {
+    "detect": "detect",
+    "detection": "detect",
+    "segment": "seg",
+    "seg": "seg",
+    "obb": "obb",
+    "pose": "pose",
+    "classify": "classify",
+}
+
+TASK_HINTS = {
+    "seg": "缺少 mask 输出",
+    "obb": "缺少角度输出",
+}
+
+# Ops that produce the tensors users can actually pick as model outputs (YOLO head side).
+CANDIDATE_OPS = {"Conv", "Concat", "Sigmoid", "Reshape", "ConvTranspose", "Transpose"}
+
+
+def task_label(task: str) -> str:
+    return TASK_LABELS.get(task, task or "?")
+
+
+def read_model_task(model_path: Path) -> str | None:
+    """Read the task recorded by Ultralytics in the ONNX metadata, normalized to our names."""
+    if model_path.suffix.lower() != ".onnx":
+        return None
+    try:
+        import onnx
+    except ModuleNotFoundError:
+        return None
+    try:
+        model = onnx.load(str(model_path), load_external_data=False)
+    except Exception:
+        return None
+    metadata = {item.key: item.value for item in model.metadata_props}
+    return ULTRALYTICS_TASKS.get(metadata.get("task", "").strip().lower())
+
+
+def ensure_task_matches(model_path: Path, profile) -> None:
+    """Reject a task/model mismatch before the (slow) container build starts.
+
+    A segment model contains every detect node, so a plain "do all my nodes exist?" check
+    happily accepts it and silently produces a detector without masks.
+    """
+    detected = read_model_task(model_path)
+    if detected is None:
+        _warn_task_by_shape(model_path, profile)
+        return
+    if detected == profile.task:
+        return
+    raise ValueError(
+        f"模型实际是 {task_label(detected)} 任务，但任务类型选的是 {task_label(profile.task)}。"
+        f"继续转换只会得到一个{TASK_HINTS.get(detected, '缺少部分输出')}的降级模型；"
+        f"请把「任务类型」改成 {task_label(detected)}"
+        f"（命令行：--task {detected}）后重试。"
+    )
+
+
+def _warn_task_by_shape(model_path: Path, profile) -> None:
+    """Fallback when the ONNX metadata was stripped: guess a richer task from the tensors."""
+    if profile.task != "detect" or model_path.suffix.lower() != ".onnx":
+        return
+    try:
+        import onnx
+    except ModuleNotFoundError:
+        return
+    try:
+        model = onnx.load(str(model_path), load_external_data=False)
+    except Exception:
+        return
+    names = {out for node in model.graph.node for out in node.output}
+    names |= {item.name for item in model.graph.output}
+    has_mask_proto = "output1" in names
+    has_mask_coeff = any(
+        len(shape) == 3 and shape[0] == 1 and shape[1] == 32
+        for shape in _onnx_tensor_shapes(model).values()
+    )
+    if has_mask_proto or has_mask_coeff:
+        print(
+            "WARNING: the ONNX graph looks like a segment model (mask outputs found) but the task "
+            "is Detect. The result will not contain masks; pass --task seg if that is what you want."
+        )
+
+
+def _onnx_tensor_shapes(model) -> dict[str, tuple]:
+    import onnx
+
+    try:
+        inferred = onnx.shape_inference.infer_shapes(model)
+    except Exception:
+        inferred = model
+    shapes: dict[str, tuple] = {}
+    for value in list(inferred.graph.input) + list(inferred.graph.value_info) + list(inferred.graph.output):
+        dims = []
+        for dim in value.type.tensor_type.shape.dim:
+            dims.append(dim.dim_value if dim.HasField("dim_value") else "?")
+        shapes[value.name] = tuple(dims)
+    return shapes
+
+
+def candidate_tensors(model, shapes: dict[str, tuple], limit: int = 20) -> list[tuple[str, tuple]]:
+    """Pick plausible output nodes: graph outputs first, then the detection head tensors.
+
+    Ultralytics names every tensor "..._output_0", so filtering by name keywords matches almost
+    the whole graph and the alphabetically first entries are always backbone layers. Instead we
+    prefer the graph outputs and the head-side ops (Conv/Concat/Sigmoid/...), which is what a user
+    actually has to choose between.
+    """
+    ordered: list[tuple[str, tuple]] = []
+    seen: set[str] = set()
+
+    def add(name: str) -> None:
+        shape = shapes.get(name)
+        if name in seen or not shape or len(shape) not in (3, 4):
+            return
+        seen.add(name)
+        ordered.append((name, shape))
+
+    for value in model.graph.output:
+        add(value.name)
+
+    preferred: list[tuple[str, tuple]] = []
+    other: list[tuple[str, tuple]] = []
+    for node in reversed(model.graph.node):
+        bucket = preferred if node.op_type in CANDIDATE_OPS else other
+        for name in node.output:
+            shape = shapes.get(name)
+            if name in seen or not shape or len(shape) not in (3, 4):
+                continue
+            seen.add(name)
+            bucket.append((name, shape))
+    return (ordered + preferred + other)[:limit]
+
+
 def validate_output_nodes(model_path: Path, profile) -> None:
     # Fail early with a useful hint when the ONNX export uses different node names.
     if model_path.suffix.lower() != ".onnx":
@@ -376,16 +521,18 @@ def validate_output_nodes(model_path: Path, profile) -> None:
     missing = [name for name in profile.output_names if name not in available]
     if not missing:
         return
-    candidates = sorted(
-        name
-        for name in available
-        if any(key in name for key in ("Concat", "Sigmoid", "dfl", "one2one_cv", "output"))
-    )
+    shapes = _onnx_tensor_shapes(model)
+    candidates = candidate_tensors(model, shapes)
+    if candidates:
+        listing = "\n".join(f"  {name}  {shape}" for name, shape in candidates)
+        hint = "candidates near the graph output (name  shape):\n" + listing
+    else:
+        hint = "no 3D/4D tensors found in the ONNX graph"
     raise ValueError(
         "output node(s) not found in the ONNX graph: "
         + ", ".join(missing)
-        + ". Node names can differ between Ultralytics exports; candidate tensors: "
-        + ", ".join(candidates[:20])
+        + ". Node names differ between Ultralytics versions; "
+        + hint
     )
 
 
